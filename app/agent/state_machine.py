@@ -1,4 +1,3 @@
-
 import json
 import os
 import threading
@@ -25,6 +24,8 @@ ACTIVE_PROPOSAL_STATUSES = {
 }
 
 REVIEW_DECISIONS = {"approved", "rejected"}
+
+ACTIVE_STAGING_STATUSES = {"staging"}
 
 
 def _timestamp():
@@ -55,7 +56,6 @@ def _load_store():
 
 def _save_store(store):
     """Atomically replace the JSON store after flushing data to disk."""
-
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     temporary_path = STORE_PATH.with_name(
@@ -188,6 +188,18 @@ def _get_proposals(record):
     return proposals
 
 
+def _find_proposal(proposals, proposal_id):
+    return next(
+        (
+            item
+            for item in proposals
+            if isinstance(item, dict)
+            and item.get("proposal_id") == proposal_id
+        ),
+        None,
+    )
+
+
 def _has_active_proposal(proposals):
     return any(
         isinstance(item, dict)
@@ -198,7 +210,6 @@ def _has_active_proposal(proposals):
 
 def reserve_patch_proposal(incident_id, proposal_id):
     """Reserve an incident before contacting an LLM provider."""
-
     with _lock:
         store = _load_store()
         record = store["incidents"].get(incident_id)
@@ -219,11 +230,7 @@ def reserve_patch_proposal(incident_id, proposal_id):
                 "patch proposal"
             )
 
-        if any(
-            isinstance(item, dict)
-            and item.get("proposal_id") == proposal_id
-            for item in proposals
-        ):
+        if _find_proposal(proposals, proposal_id) is not None:
             raise ValueError("Patch proposal already exists")
 
         reservation = {
@@ -244,7 +251,6 @@ def reserve_patch_proposal(incident_id, proposal_id):
 
 def complete_patch_proposal(incident_id, proposal_id, proposal):
     """Replace a generation reservation with the completed proposal."""
-
     with _lock:
         store = _load_store()
         record = store["incidents"].get(incident_id)
@@ -288,7 +294,6 @@ def complete_patch_proposal(incident_id, proposal_id, proposal):
 
 def cancel_patch_proposal_reservation(incident_id, proposal_id):
     """Remove a reservation when generation fails."""
-
     with _lock:
         store = _load_store()
         record = store["incidents"].get(incident_id)
@@ -316,7 +321,6 @@ def cancel_patch_proposal_reservation(incident_id, proposal_id):
 
 def create_patch_proposal(incident_id, proposal):
     """Persist a completed proposal without using a reservation."""
-
     with _lock:
         store = _load_store()
         record = store["incidents"].get(incident_id)
@@ -342,11 +346,7 @@ def create_patch_proposal(incident_id, proposal):
         if not proposal_id:
             raise ValueError("Proposal ID is required")
 
-        if any(
-            isinstance(item, dict)
-            and item.get("proposal_id") == proposal_id
-            for item in proposals
-        ):
+        if _find_proposal(proposals, proposal_id) is not None:
             raise ValueError("Patch proposal already exists")
 
         proposal.setdefault("review_history", [])
@@ -377,14 +377,10 @@ def get_patch_proposal(incident_id, proposal_id):
         if record is None:
             raise KeyError("Incident not found")
 
-        for proposal in _get_proposals(record):
-            if (
-                isinstance(proposal, dict)
-                and proposal.get("proposal_id") == proposal_id
-            ):
-                return proposal
-
-        return None
+        return _find_proposal(
+            _get_proposals(record),
+            proposal_id,
+        )
 
 
 def review_patch_proposal(
@@ -399,7 +395,6 @@ def review_patch_proposal(
 
     Approval only changes the review status. It never applies a patch.
     """
-
     if decision not in REVIEW_DECISIONS:
         raise ValueError("Decision must be approved or rejected")
 
@@ -437,16 +432,7 @@ def review_patch_proposal(
             raise KeyError("Incident not found")
 
         proposals = _get_proposals(record)
-
-        proposal = next(
-            (
-                item
-                for item in proposals
-                if isinstance(item, dict)
-                and item.get("proposal_id") == proposal_id
-            ),
-            None,
-        )
+        proposal = _find_proposal(proposals, proposal_id)
 
         if proposal is None:
             raise KeyError("Patch proposal not found")
@@ -495,6 +481,198 @@ def review_patch_proposal(
 
         record["updated_at"] = now
 
+        _save_store(store)
+
+        return proposal
+
+
+def reserve_patch_staging(incident_id, proposal_id):
+    """
+    Atomically reserve an approved proposal for workspace staging.
+
+    Failed attempts may be retried. Already staged proposals cannot
+    be staged again through this lifecycle.
+    """
+    with _lock:
+        store = _load_store()
+        record = store["incidents"].get(incident_id)
+
+        if record is None:
+            raise KeyError("Incident not found")
+
+        proposal = _find_proposal(
+            _get_proposals(record),
+            proposal_id,
+        )
+
+        if proposal is None:
+            raise KeyError("Patch proposal not found")
+
+        if proposal.get("review_status") != "approved":
+            raise ValueError(
+                "Only approved patch proposals can be staged"
+            )
+
+        current_status = proposal.get(
+            "staging_status",
+            "not_staged",
+        )
+
+        if current_status in ACTIVE_STAGING_STATUSES:
+            raise ValueError(
+                "Patch proposal staging is already in progress"
+            )
+
+        if current_status == "staged":
+            raise ValueError(
+                "Patch proposal has already been staged"
+            )
+
+        now = _timestamp()
+        history = proposal.setdefault("staging_history", [])
+
+        if not isinstance(history, list):
+            raise RuntimeError("Proposal staging history is invalid")
+
+        proposal["staging_status"] = "staging"
+        proposal["staging_started_at"] = now
+        proposal.pop("staging_failure", None)
+
+        history.append({
+            "status": "staging",
+            "timestamp": now,
+        })
+
+        record["updated_at"] = now
+        _save_store(store)
+
+        return proposal
+
+
+def complete_patch_staging(
+    incident_id,
+    proposal_id,
+    staging_result,
+):
+    """Persist the result of a successful isolated workspace staging."""
+    if not isinstance(staging_result, dict):
+        raise ValueError("Staging result must be a dictionary")
+
+    workspace_path = staging_result.get("workspace_path")
+    staged_files = staging_result.get("staged_files")
+
+    if not isinstance(workspace_path, str) or not workspace_path:
+        raise ValueError("Staging result has no workspace path")
+
+    if not isinstance(staged_files, list) or not staged_files:
+        raise ValueError("Staging result has no staged files")
+
+    with _lock:
+        store = _load_store()
+        record = store["incidents"].get(incident_id)
+
+        if record is None:
+            raise KeyError("Incident not found")
+
+        proposal = _find_proposal(
+            _get_proposals(record),
+            proposal_id,
+        )
+
+        if proposal is None:
+            raise KeyError("Patch proposal not found")
+
+        if proposal.get("staging_status") != "staging":
+            raise ValueError(
+                "Proposal does not have an active staging reservation"
+            )
+
+        now = _timestamp()
+        history = proposal.setdefault("staging_history", [])
+
+        if not isinstance(history, list):
+            raise RuntimeError("Proposal staging history is invalid")
+
+        proposal["staging_status"] = "staged"
+        proposal["staged_at"] = now
+        proposal["workspace_path"] = workspace_path
+        proposal["staged_files"] = staged_files
+        proposal["staging_safety"] = staging_result.get(
+            "safety",
+            {},
+        )
+
+        history.append({
+            "status": "staged",
+            "timestamp": now,
+            "staged_files": staged_files,
+        })
+
+        # Staging never means applying the patch to the source repository.
+        safety = proposal.setdefault("safety", {})
+
+        if not isinstance(safety, dict):
+            raise RuntimeError("Proposal safety metadata is invalid")
+
+        safety["patch_applied"] = False
+        safety["original_repository_modified"] = False
+        safety["commands_executed"] = False
+        safety["tests_executed"] = False
+
+        record["updated_at"] = now
+        _save_store(store)
+
+        return proposal
+
+
+def fail_patch_staging(
+    incident_id,
+    proposal_id,
+    error,
+):
+    """Persist a failed staging attempt and allow a later retry."""
+    if not isinstance(error, str) or not error.strip():
+        error = "Patch staging failed"
+
+    error = error.strip()[:1000]
+
+    with _lock:
+        store = _load_store()
+        record = store["incidents"].get(incident_id)
+
+        if record is None:
+            raise KeyError("Incident not found")
+
+        proposal = _find_proposal(
+            _get_proposals(record),
+            proposal_id,
+        )
+
+        if proposal is None:
+            raise KeyError("Patch proposal not found")
+
+        if proposal.get("staging_status") != "staging":
+            raise ValueError(
+                "Proposal does not have an active staging reservation"
+            )
+
+        now = _timestamp()
+        history = proposal.setdefault("staging_history", [])
+
+        if not isinstance(history, list):
+            raise RuntimeError("Proposal staging history is invalid")
+
+        proposal["staging_status"] = "staging_failed"
+        proposal["staging_failure"] = error
+        proposal["staging_failed_at"] = now
+
+        history.append({
+            "status": "staging_failed",
+            "timestamp": now,
+            "error": error,
+        })
+
+        record["updated_at"] = now
         _save_store(store)
 
         return proposal

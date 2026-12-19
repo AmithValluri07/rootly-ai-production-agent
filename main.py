@@ -24,8 +24,16 @@ from app.agent.state_machine import (
     get_patch_proposals,
     get_patch_proposal,
     review_patch_proposal,
+    reserve_patch_staging,
+    complete_patch_staging,
+    fail_patch_staging,
 )
 from app.tools.patch_generator import generate_patch_proposal
+from app.api.patch_staging import router as patch_staging_router
+from app.tools.patch_workspace import (
+    stage_approved_patch_proposal,
+    cleanup_patch_workspace,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -35,6 +43,8 @@ app = FastAPI(
     description="AI-powered production incident investigation and debugging platform",
     version="1.0.0",
 )
+
+app.include_router(patch_staging_router)
 
 
 class PatchApprovalRequest(BaseModel):
@@ -78,7 +88,6 @@ def _review_proposal(
 
     except KeyError as exc:
         message = str(exc).strip("'")
-
         raise HTTPException(
             status_code=404,
             detail=message,
@@ -89,6 +98,21 @@ def _review_proposal(
             status_code=409,
             detail=str(exc),
         ) from exc
+
+
+def _fail_staging_safely(incident_id, proposal_id, error):
+    try:
+        fail_patch_staging(
+            incident_id=incident_id,
+            proposal_id=proposal_id,
+            error=error,
+        )
+    except Exception:
+        logger.exception(
+            "Could not persist staging failure for incident %s, proposal %s",
+            incident_id,
+            proposal_id,
+        )
 
 
 @app.get("/")
@@ -131,7 +155,6 @@ def get_incident_details(incident_id: str):
 @app.post("/incidents/{incident_id}/patch-proposals")
 def create_incident_patch_proposal(incident_id: str):
     """Generate and persist a patch proposal for a completed incident."""
-
     incident = get_incident(incident_id)
 
     if incident is None:
@@ -202,7 +225,6 @@ def create_incident_patch_proposal(incident_id: str):
 
     except ValueError as exc:
         _cancel_reservation_safely(incident_id, proposal_id)
-
         raise HTTPException(
             status_code=422,
             detail=str(exc),
@@ -210,12 +232,10 @@ def create_incident_patch_proposal(incident_id: str):
 
     except (RuntimeError, OSError) as exc:
         _cancel_reservation_safely(incident_id, proposal_id)
-
         logger.warning(
             "Patch generation unavailable: %s",
             type(exc).__name__,
         )
-
         raise HTTPException(
             status_code=503,
             detail="Patch generation is currently unavailable",
@@ -243,7 +263,6 @@ def create_incident_patch_proposal(incident_id: str):
 
     except (KeyError, ValueError) as exc:
         _cancel_reservation_safely(incident_id, proposal_id)
-
         raise HTTPException(
             status_code=409,
             detail=str(exc),
@@ -311,7 +330,6 @@ def approve_incident_patch_proposal(
     request: PatchApprovalRequest,
 ):
     """Approve a proposal for a future controlled execution stage."""
-
     return _review_proposal(
         incident_id=incident_id,
         proposal_id=proposal_id,
@@ -330,7 +348,6 @@ def reject_incident_patch_proposal(
     request: PatchRejectionRequest,
 ):
     """Reject a proposal and preserve the review reason."""
-
     return _review_proposal(
         incident_id=incident_id,
         proposal_id=proposal_id,
@@ -338,3 +355,123 @@ def reject_incident_patch_proposal(
         reviewer=request.reviewer,
         reason=request.reason,
     )
+
+
+@app.post(
+    "/incidents/{incident_id}/patch-proposals/{proposal_id}/stage"
+)
+def stage_incident_patch_proposal(
+    incident_id: str,
+    proposal_id: str,
+):
+    """
+    Stage an approved patch in an isolated temporary workspace.
+
+    This endpoint does not modify the original repository and does not
+    execute commands or tests.
+    """
+    try:
+        proposal = reserve_patch_staging(
+            incident_id,
+            proposal_id,
+        )
+
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=str(exc).strip("'"),
+        ) from exc
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc),
+        ) from exc
+
+    staging_result = None
+
+    try:
+        staging_result = stage_approved_patch_proposal(
+            proposal=proposal,
+            repository_root=get_repository_root(),
+        )
+
+        completed_proposal = complete_patch_staging(
+            incident_id=incident_id,
+            proposal_id=proposal_id,
+            staging_result=staging_result,
+        )
+
+        return completed_proposal
+
+    except ValueError as exc:
+        _fail_staging_safely(
+            incident_id,
+            proposal_id,
+            str(exc),
+        )
+
+        if staging_result and staging_result.get("workspace_path"):
+            try:
+                cleanup_patch_workspace(
+                    staging_result["workspace_path"]
+                )
+            except Exception:
+                logger.exception("Could not clean up failed staging workspace")
+
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+
+    except (RuntimeError, OSError) as exc:
+        _fail_staging_safely(
+            incident_id,
+            proposal_id,
+            f"Staging failed: {type(exc).__name__}",
+        )
+
+        if staging_result and staging_result.get("workspace_path"):
+            try:
+                cleanup_patch_workspace(
+                    staging_result["workspace_path"]
+                )
+            except Exception:
+                logger.exception("Could not clean up failed staging workspace")
+
+        logger.warning(
+            "Patch staging unavailable for incident %s: %s",
+            incident_id,
+            type(exc).__name__,
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="Patch staging is currently unavailable",
+        ) from exc
+
+    except Exception as exc:
+        _fail_staging_safely(
+            incident_id,
+            proposal_id,
+            f"Unexpected staging failure: {type(exc).__name__}",
+        )
+
+        if staging_result and staging_result.get("workspace_path"):
+            try:
+                cleanup_patch_workspace(
+                    staging_result["workspace_path"]
+                )
+            except Exception:
+                logger.exception("Could not clean up failed staging workspace")
+
+        logger.exception(
+            "Unexpected patch staging error for incident %s, proposal %s",
+            incident_id,
+            proposal_id,
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred while staging the patch",
+        ) from exc
