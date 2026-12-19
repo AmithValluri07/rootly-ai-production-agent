@@ -1,3 +1,4 @@
+
 import json
 import os
 import threading
@@ -23,6 +24,8 @@ ACTIVE_PROPOSAL_STATUSES = {
     "pending",
 }
 
+REVIEW_DECISIONS = {"approved", "rejected"}
+
 
 def _timestamp():
     return datetime.now(timezone.utc).isoformat()
@@ -33,9 +36,7 @@ def _load_store():
         return {"incidents": {}}
 
     try:
-        store = json.loads(
-            STORE_PATH.read_text(encoding="utf-8")
-        )
+        store = json.loads(STORE_PATH.read_text(encoding="utf-8"))
 
         if (
             not isinstance(store, dict)
@@ -167,7 +168,6 @@ def get_incident(incident_id):
 def list_incidents():
     with _lock:
         store = _load_store()
-
         incidents = list(store["incidents"].values())
 
         return sorted(
@@ -197,11 +197,7 @@ def _has_active_proposal(proposals):
 
 
 def reserve_patch_proposal(incident_id, proposal_id):
-    """
-    Reserve the incident before contacting an LLM provider.
-
-    This prevents duplicate generation requests within this process.
-    """
+    """Reserve an incident before contacting an LLM provider."""
 
     with _lock:
         store = _load_store()
@@ -279,6 +275,7 @@ def complete_patch_proposal(incident_id, proposal_id, proposal):
                         "Completed proposal must have pending review status"
                     )
 
+                proposal.setdefault("review_history", [])
                 proposals[index] = proposal
                 record["updated_at"] = _timestamp()
 
@@ -352,6 +349,7 @@ def create_patch_proposal(incident_id, proposal):
         ):
             raise ValueError("Patch proposal already exists")
 
+        proposal.setdefault("review_history", [])
         proposals.append(proposal)
         record["updated_at"] = _timestamp()
 
@@ -387,3 +385,116 @@ def get_patch_proposal(incident_id, proposal_id):
                 return proposal
 
         return None
+
+
+def review_patch_proposal(
+    incident_id,
+    proposal_id,
+    decision,
+    reviewer,
+    reason=None,
+):
+    """
+    Record a human review decision.
+
+    Approval only changes the review status. It never applies a patch.
+    """
+
+    if decision not in REVIEW_DECISIONS:
+        raise ValueError("Decision must be approved or rejected")
+
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        raise ValueError("Reviewer identity is required")
+
+    reviewer = reviewer.strip()
+
+    if len(reviewer) > 120:
+        raise ValueError("Reviewer identity cannot exceed 120 characters")
+
+    if decision == "rejected":
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("A rejection reason is required")
+
+        reason = reason.strip()
+
+        if len(reason) > 2000:
+            raise ValueError("Rejection reason cannot exceed 2000 characters")
+
+    elif reason is not None:
+        if not isinstance(reason, str):
+            raise ValueError("Review note must be a string")
+
+        reason = reason.strip() or None
+
+        if reason and len(reason) > 2000:
+            raise ValueError("Review note cannot exceed 2000 characters")
+
+    with _lock:
+        store = _load_store()
+        record = store["incidents"].get(incident_id)
+
+        if record is None:
+            raise KeyError("Incident not found")
+
+        proposals = _get_proposals(record)
+
+        proposal = next(
+            (
+                item
+                for item in proposals
+                if isinstance(item, dict)
+                and item.get("proposal_id") == proposal_id
+            ),
+            None,
+        )
+
+        if proposal is None:
+            raise KeyError("Patch proposal not found")
+
+        if proposal.get("review_status") != "pending":
+            raise ValueError(
+                "Only pending proposals can be reviewed; "
+                f"current status is '{proposal.get('review_status')}'"
+            )
+
+        now = _timestamp()
+
+        review_event = {
+            "decision": decision,
+            "reviewer": reviewer,
+            "timestamp": now,
+        }
+
+        if reason is not None:
+            review_event["reason"] = reason
+
+        review_history = proposal.setdefault("review_history", [])
+
+        if not isinstance(review_history, list):
+            raise RuntimeError("Proposal review history is invalid")
+
+        review_history.append(review_event)
+
+        proposal["review_status"] = decision
+        proposal["reviewed_at"] = now
+        proposal["reviewed_by"] = reviewer
+
+        if decision == "rejected":
+            proposal["rejection_reason"] = reason
+        elif reason is not None:
+            proposal["review_note"] = reason
+
+        # Explicitly preserve the separation between review and execution.
+        safety = proposal.setdefault("safety", {})
+
+        if not isinstance(safety, dict):
+            raise RuntimeError("Proposal safety metadata is invalid")
+
+        safety["patch_applied"] = False
+        safety["human_approval_required"] = True
+
+        record["updated_at"] = now
+
+        _save_store(store)
+
+        return proposal

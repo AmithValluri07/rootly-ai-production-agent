@@ -1,3 +1,4 @@
+
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -7,6 +8,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
 from app.api.schemas import IncidentCreate
 from app.agent.orchestrator import (
@@ -21,6 +23,7 @@ from app.agent.state_machine import (
     cancel_patch_proposal_reservation,
     get_patch_proposals,
     get_patch_proposal,
+    review_patch_proposal,
 )
 from app.tools.patch_generator import generate_patch_proposal
 
@@ -34,6 +37,16 @@ app = FastAPI(
 )
 
 
+class PatchApprovalRequest(BaseModel):
+    reviewer: str = Field(min_length=1, max_length=120)
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class PatchRejectionRequest(BaseModel):
+    reviewer: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
 def _cancel_reservation_safely(incident_id, proposal_id):
     try:
         cancel_patch_proposal_reservation(
@@ -45,6 +58,37 @@ def _cancel_reservation_safely(incident_id, proposal_id):
             "Could not release patch proposal reservation for incident %s",
             incident_id,
         )
+
+
+def _review_proposal(
+    incident_id,
+    proposal_id,
+    decision,
+    reviewer,
+    reason=None,
+):
+    try:
+        return review_patch_proposal(
+            incident_id=incident_id,
+            proposal_id=proposal_id,
+            decision=decision,
+            reviewer=reviewer,
+            reason=reason,
+        )
+
+    except KeyError as exc:
+        message = str(exc).strip("'")
+
+        raise HTTPException(
+            status_code=404,
+            detail=message,
+        ) from exc
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc),
+        ) from exc
 
 
 @app.get("/")
@@ -131,26 +175,24 @@ def create_incident_patch_proposal(incident_id: str):
 
     proposal_id = str(uuid4())
 
-    # Reserve before calling Gemini or Groq.
     try:
         reserve_patch_proposal(
             incident_id,
             proposal_id,
         )
 
-    except KeyError:
+    except KeyError as exc:
         raise HTTPException(
             status_code=404,
             detail="Incident not found",
-        )
+        ) from exc
 
     except ValueError as exc:
         raise HTTPException(
             status_code=409,
             detail=str(exc),
-        )
+        ) from exc
 
-    # Generate the proposal after the reservation is persisted.
     try:
         generated = generate_patch_proposal(
             evidence=evidence,
@@ -159,21 +201,15 @@ def create_incident_patch_proposal(incident_id: str):
         )
 
     except ValueError as exc:
-        _cancel_reservation_safely(
-            incident_id,
-            proposal_id,
-        )
+        _cancel_reservation_safely(incident_id, proposal_id)
 
         raise HTTPException(
             status_code=422,
             detail=str(exc),
-        )
+        ) from exc
 
     except (RuntimeError, OSError) as exc:
-        _cancel_reservation_safely(
-            incident_id,
-            proposal_id,
-        )
+        _cancel_reservation_safely(incident_id, proposal_id)
 
         logger.warning(
             "Patch generation unavailable: %s",
@@ -183,13 +219,10 @@ def create_incident_patch_proposal(incident_id: str):
         raise HTTPException(
             status_code=503,
             detail="Patch generation is currently unavailable",
-        )
+        ) from exc
 
     except Exception:
-        _cancel_reservation_safely(
-            incident_id,
-            proposal_id,
-        )
+        _cancel_reservation_safely(incident_id, proposal_id)
         raise
 
     proposal_record = {
@@ -197,10 +230,10 @@ def create_incident_patch_proposal(incident_id: str):
         "incident_id": incident_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "review_status": "pending",
+        "review_history": [],
         **generated,
     }
 
-    # Replace the reservation with the completed proposal.
     try:
         complete_patch_proposal(
             incident_id,
@@ -209,21 +242,15 @@ def create_incident_patch_proposal(incident_id: str):
         )
 
     except (KeyError, ValueError) as exc:
-        _cancel_reservation_safely(
-            incident_id,
-            proposal_id,
-        )
+        _cancel_reservation_safely(incident_id, proposal_id)
 
         raise HTTPException(
             status_code=409,
             detail=str(exc),
-        )
+        ) from exc
 
     except Exception:
-        _cancel_reservation_safely(
-            incident_id,
-            proposal_id,
-        )
+        _cancel_reservation_safely(incident_id, proposal_id)
         raise
 
     return proposal_record
@@ -234,11 +261,11 @@ def get_incident_patch_proposals(incident_id: str):
     try:
         proposals = get_patch_proposals(incident_id)
 
-    except KeyError:
+    except KeyError as exc:
         raise HTTPException(
             status_code=404,
             detail="Incident not found",
-        )
+        ) from exc
 
     return {
         "incident_id": incident_id,
@@ -260,11 +287,11 @@ def get_incident_patch_proposal(
             proposal_id,
         )
 
-    except KeyError:
+    except KeyError as exc:
         raise HTTPException(
             status_code=404,
             detail="Incident not found",
-        )
+        ) from exc
 
     if proposal is None:
         raise HTTPException(
@@ -273,3 +300,41 @@ def get_incident_patch_proposal(
         )
 
     return proposal
+
+
+@app.post(
+    "/incidents/{incident_id}/patch-proposals/{proposal_id}/approve"
+)
+def approve_incident_patch_proposal(
+    incident_id: str,
+    proposal_id: str,
+    request: PatchApprovalRequest,
+):
+    """Approve a proposal for a future controlled execution stage."""
+
+    return _review_proposal(
+        incident_id=incident_id,
+        proposal_id=proposal_id,
+        decision="approved",
+        reviewer=request.reviewer,
+        reason=request.note,
+    )
+
+
+@app.post(
+    "/incidents/{incident_id}/patch-proposals/{proposal_id}/reject"
+)
+def reject_incident_patch_proposal(
+    incident_id: str,
+    proposal_id: str,
+    request: PatchRejectionRequest,
+):
+    """Reject a proposal and preserve the review reason."""
+
+    return _review_proposal(
+        incident_id=incident_id,
+        proposal_id=proposal_id,
+        decision="rejected",
+        reviewer=request.reviewer,
+        reason=request.reason,
+    )
