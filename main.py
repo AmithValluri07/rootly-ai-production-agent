@@ -27,7 +27,7 @@ from app.agent.state_machine import (
 )
 from app.tools.patch_generator import generate_patch_proposal
 from app.api.patch_staging import router as patch_staging_router
-
+from app.api.webhooks import router as webhook_router
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,7 @@ app = FastAPI(
 )
 
 app.include_router(patch_staging_router)
+app.include_router(webhook_router)
 
 
 class PatchApprovalRequest(BaseModel):
@@ -210,7 +211,6 @@ def create_incident_patch_proposal(incident_id: str):
 
     except (RuntimeError, OSError) as exc:
         _cancel_reservation_safely(incident_id, proposal_id)
-
         logger.warning(
             "Patch generation unavailable: %s",
             type(exc).__name__,
@@ -243,7 +243,6 @@ def create_incident_patch_proposal(incident_id: str):
 
     except (KeyError, ValueError) as exc:
         _cancel_reservation_safely(incident_id, proposal_id)
-
         raise HTTPException(
             status_code=409,
             detail=str(exc),
@@ -336,6 +335,7 @@ def reject_incident_patch_proposal(
         reviewer=request.reviewer,
         reason=request.reason,
     )
+
 
 
 
