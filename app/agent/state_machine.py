@@ -1,3 +1,4 @@
+
 import json
 import os
 import threading
@@ -26,6 +27,14 @@ ACTIVE_PROPOSAL_STATUSES = {
 REVIEW_DECISIONS = {"approved", "rejected"}
 
 ACTIVE_STAGING_STATUSES = {"staging"}
+
+ACTIVE_VERIFICATION_STATUSES = {"verifying"}
+
+FINAL_VERIFICATION_STATUSES = {
+    "passed",
+    "failed",
+    "timed_out",
+}
 
 
 def _timestamp():
@@ -668,6 +677,249 @@ def fail_patch_staging(
 
         history.append({
             "status": "staging_failed",
+            "timestamp": now,
+            "error": error,
+        })
+
+        record["updated_at"] = now
+        _save_store(store)
+
+        return proposal
+
+
+def reserve_patch_verification(incident_id, proposal_id):
+    """
+    Reserve an approved and staged proposal for isolated verification.
+
+    Failed and timed-out verification attempts can be retried.
+    A proposal that has passed verification cannot be run again.
+    """
+    with _lock:
+        store = _load_store()
+        record = store["incidents"].get(incident_id)
+
+        if record is None:
+            raise KeyError("Incident not found")
+
+        proposal = _find_proposal(
+            _get_proposals(record),
+            proposal_id,
+        )
+
+        if proposal is None:
+            raise KeyError("Patch proposal not found")
+
+        if proposal.get("review_status") != "approved":
+            raise ValueError(
+                "Only approved patch proposals can be verified"
+            )
+
+        if proposal.get("staging_status") != "staged":
+            raise ValueError(
+                "Patch proposal must be staged before verification"
+            )
+
+        if proposal.get("verification_status") in (
+            ACTIVE_VERIFICATION_STATUSES
+        ):
+            raise ValueError(
+                "Patch proposal verification is already in progress"
+            )
+
+        if proposal.get("verification_status") == "passed":
+            raise ValueError(
+                "Patch proposal has already passed verification"
+            )
+
+        if not proposal.get("workspace_path"):
+            raise ValueError("Staged workspace path is missing")
+
+        staged_files = proposal.get("staged_files")
+
+        if not isinstance(staged_files, list) or not staged_files:
+            raise ValueError("Staged file list is missing or invalid")
+
+        history = proposal.setdefault("verification_history", [])
+
+        if not isinstance(history, list):
+            raise RuntimeError(
+                "Proposal verification history is invalid"
+            )
+
+        now = _timestamp()
+
+        proposal["verification_status"] = "verifying"
+        proposal["verification_started_at"] = now
+        proposal.pop("verification_failure", None)
+
+        history.append({
+            "status": "verifying",
+            "timestamp": now,
+        })
+
+        record["updated_at"] = now
+        _save_store(store)
+
+        return proposal
+
+
+def complete_patch_verification(
+    incident_id,
+    proposal_id,
+    verification_result,
+):
+    """
+    Persist the outcome of isolated Docker verification.
+
+    A test failure or timeout is a verification result, not an
+    infrastructure exception.
+    """
+    if not isinstance(verification_result, dict):
+        raise ValueError(
+            "Verification result must be a dictionary"
+        )
+
+    status = verification_result.get("status")
+
+    if status not in FINAL_VERIFICATION_STATUSES:
+        raise ValueError(
+            "Verification status must be passed, failed, or timed_out"
+        )
+
+    duration = verification_result.get("duration_seconds", 0)
+
+    if (
+        isinstance(duration, bool)
+        or not isinstance(duration, (int, float))
+        or duration < 0
+    ):
+        raise ValueError("Verification duration must be non-negative")
+
+    summary = verification_result.get("summary", "")
+    output = verification_result.get("output", "")
+    return_code = verification_result.get("return_code")
+
+    if not isinstance(summary, str):
+        raise ValueError("Verification summary must be a string")
+
+    if not isinstance(output, str):
+        raise ValueError("Verification output must be a string")
+
+    if return_code is not None and (
+        isinstance(return_code, bool) or not isinstance(return_code, int)
+    ):
+        raise ValueError("Verification return code must be an integer")
+
+    with _lock:
+        store = _load_store()
+        record = store["incidents"].get(incident_id)
+
+        if record is None:
+            raise KeyError("Incident not found")
+
+        proposal = _find_proposal(
+            _get_proposals(record),
+            proposal_id,
+        )
+
+        if proposal is None:
+            raise KeyError("Patch proposal not found")
+
+        if proposal.get("verification_status") != "verifying":
+            raise ValueError(
+                "Proposal does not have an active verification reservation"
+            )
+
+        history = proposal.setdefault("verification_history", [])
+
+        if not isinstance(history, list):
+            raise RuntimeError(
+                "Proposal verification history is invalid"
+            )
+
+        now = _timestamp()
+
+        result = {
+            "status": status,
+            "timestamp": now,
+            "summary": summary[:1000],
+            "output": output[-12000:],
+            "duration_seconds": round(float(duration), 3),
+            "return_code": return_code,
+        }
+
+        proposal["verification_status"] = status
+        proposal["verification_result"] = result
+        proposal["verified_at"] = now
+
+        history.append(result.copy())
+
+        # Verification never applies a patch to the original repository.
+        safety = proposal.setdefault("safety", {})
+
+        if not isinstance(safety, dict):
+            raise RuntimeError("Proposal safety metadata is invalid")
+
+        safety["patch_applied"] = False
+        safety["original_repository_modified"] = False
+        safety["verification_executed_in_docker"] = True
+
+        record["updated_at"] = now
+        _save_store(store)
+
+        return proposal
+
+
+def fail_patch_verification(
+    incident_id,
+    proposal_id,
+    error,
+):
+    """
+    Record a verification infrastructure failure.
+
+    The failed attempt remains retryable unless a later verification passes.
+    """
+    if not isinstance(error, str) or not error.strip():
+        error = "Patch verification infrastructure failed"
+
+    error = error.strip()[:1000]
+
+    with _lock:
+        store = _load_store()
+        record = store["incidents"].get(incident_id)
+
+        if record is None:
+            raise KeyError("Incident not found")
+
+        proposal = _find_proposal(
+            _get_proposals(record),
+            proposal_id,
+        )
+
+        if proposal is None:
+            raise KeyError("Patch proposal not found")
+
+        if proposal.get("verification_status") != "verifying":
+            raise ValueError(
+                "Proposal does not have an active verification reservation"
+            )
+
+        history = proposal.setdefault("verification_history", [])
+
+        if not isinstance(history, list):
+            raise RuntimeError(
+                "Proposal verification history is invalid"
+            )
+
+        now = _timestamp()
+
+        proposal["verification_status"] = "failed"
+        proposal["verification_failure"] = error
+        proposal["verification_failed_at"] = now
+
+        history.append({
+            "status": "failed",
             "timestamp": now,
             "error": error,
         })

@@ -63,6 +63,23 @@ def setup_orchestrator(monkeypatch):
         },
     )
 
+    # Prevent real embedding generation and database retrieval.
+    monkeypatch.setattr(
+        orchestrator,
+        "search_similar_incidents",
+        lambda **kwargs: [],
+    )
+
+    # Prevent real embedding generation and database persistence.
+    monkeypatch.setattr(
+        orchestrator,
+        "save_incident_memory",
+        lambda **kwargs: {
+            "status": "saved",
+            "test_mode": True,
+        },
+    )
+
     monkeypatch.setattr(
         orchestrator,
         "analyze_with_fallback",
@@ -113,6 +130,9 @@ def test_successful_investigation(setup_orchestrator, incident_data):
     assert result["safety"]["patch_generated"] is False
     assert result["safety"]["tests_executed"] is False
     assert result["safety"]["human_approval_required"] is True
+
+    assert result["memory"]["retrieval"]["results_found"] == 0
+    assert result["memory"]["storage"]["test_mode"] is True
 
     transitions = setup_orchestrator["transitions"]
 

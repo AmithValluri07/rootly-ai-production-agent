@@ -27,6 +27,9 @@ from app.agent.state_machine import (
 )
 from app.tools.patch_generator import generate_patch_proposal
 from app.api.patch_staging import router as patch_staging_router
+from app.api.patch_verification import (
+    router as patch_verification_router,
+)
 from app.api.webhooks import router as webhook_router
 
 logger = logging.getLogger(__name__)
@@ -38,6 +41,7 @@ app = FastAPI(
 )
 
 app.include_router(patch_staging_router)
+app.include_router(patch_verification_router)
 app.include_router(webhook_router)
 
 
@@ -335,6 +339,7 @@ def reject_incident_patch_proposal(
         reviewer=request.reviewer,
         reason=request.reason,
     )
+
 
 
 
