@@ -1,7 +1,7 @@
 
 # Rootly AI Production Agent
 
-![Rootly AI Agent - Incident Resolution Banner](./assets/Rootly%20AI%20Incident%20Resolution%20Dashboard.png)
+![Rootly AI Agent Poster](https://chatgpt.com/s/m_6b3235b4f6c08191a41f6be73c040bf0)
 
 **Detect. Investigate. Resolve. Verify.**
 
