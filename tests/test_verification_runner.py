@@ -380,3 +380,52 @@ def test_run_patch_verification_rejects_invalid_timeout(tmp_path):
             repository,
             timeout_seconds=10,
         )
+def test_cleanup_timeout_does_not_hide_verification_result(
+    tmp_path, monkeypatch
+):
+    _, _, proposal = create_workspace(tmp_path)
+
+    repository = tmp_path / "repository"
+    repository.mkdir()
+
+    monkeypatch.setattr(
+        runner,
+        "_ensure_docker_image",
+        lambda *args: None,
+    )
+    monkeypatch.setattr(
+        runner,
+        "_copy_repository",
+        lambda source, destination: Path(destination).mkdir(
+            parents=True,
+            exist_ok=True,
+        ),
+    )
+    monkeypatch.setattr(
+        runner,
+        "_overlay_staged_files",
+        lambda *args: None,
+    )
+
+    def fake_run(command, **kwargs):
+        if command[:3] == ["docker", "rm", "-f"]:
+            raise subprocess.TimeoutExpired(
+                command,
+                timeout=30,
+            )
+
+        return SimpleNamespace(
+            returncode=0,
+            stdout="5 passed",
+            stderr="",
+        )
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    result = runner.run_patch_verification(
+        proposal,
+        repository,
+    )
+
+    assert result["status"] == "passed"
+    assert result["return_code"] == 0

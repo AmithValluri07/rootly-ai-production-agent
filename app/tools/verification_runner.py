@@ -39,8 +39,8 @@ FIXED_TEST_COMMAND = (
     "pytest",
     "-q",
     "tests",
+    "demo_order_service/regression_checks.py",
 )
-
 
 def _validate_timeout(timeout_seconds):
     if (
@@ -414,15 +414,19 @@ def run_patch_verification(
             ) from exc
 
         finally:
-            subprocess.run(
-                [
-                    "docker",
-                    "rm",
-                    "-f",
-                    container_name,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
+            try:
+                subprocess.run(
+                    [
+                        "docker",
+                        "rm",
+                        "-f",
+                        container_name,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+            except (subprocess.TimeoutExpired, FileNotFoundError):
+                # Cleanup is best-effort. Do not hide the verification result.
+                pass

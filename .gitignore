@@ -17,4 +17,5 @@ data/
 .pytest_cache/
 
 # IDE
-.vscode/
+.vscode/frontend/node_modules/
+frontend/dist/
