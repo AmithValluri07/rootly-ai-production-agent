@@ -1,7 +1,7 @@
 
 # Rootly AI Production Agent
 
-![Rootly AI Agent Poster](https://chatgpt.com/s/m_6b3235b4f6c08191a41f6be73c040bf0)
+![Rootly AI Command Center](./assets/Rootly%20AI%20Command%20Center%20Dashboard.png)
 
 **Detect. Investigate. Resolve. Verify.**
 
