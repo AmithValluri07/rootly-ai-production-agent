@@ -1,7 +1,7 @@
 
 # Rootly AI Production Agent
 
-![Rootly AI Command Center](./assets/Rootly%20AI%20Command%20Center%20Dashboard.png)
+![Rootly AI Incident Resolution](./assets/Rootly%20AI%20Incident%20Resolution%20Dashboard.png)
 
 **Detect. Investigate. Resolve. Verify.**
 
