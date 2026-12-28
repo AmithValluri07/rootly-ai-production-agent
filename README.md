@@ -1,6 +1,8 @@
 
 # Rootly AI Production Agent
 
+![Rootly AI Agent Poster](https://chatgpt.com/s/m_6b3235b4f6c08191a41f6be73c040bf0)
+
 **Detect. Investigate. Resolve. Verify.**
 
 Rootly AI Production Agent is an AI-powered incident investigation and recovery platform designed to help developers investigate production failures, generate safe code-patch proposals, validate proposed fixes in isolated Docker environments, and review recovery outcomes before applying changes.
@@ -21,6 +23,10 @@ It combines LLM-powered investigation, retrieval-augmented memory, automated tes
 - **Failure simulation:** Reproduce selected failure scenarios and demonstrate recovery workflows.
 - **OpenTelemetry monitoring:** Instrument FastAPI and HTTPX and export traces through OTLP.
 - **Operations dashboard:** React and TypeScript frontend connected to the FastAPI backend.
+
+## Frontend Dashboard Preview
+
+![Rootly AI Command Center Dashboard](./assets/Rootly%20AI%20Command%20Center%20Dashboard.png)
 
 ## Architecture
 
@@ -48,19 +54,19 @@ It combines LLM-powered investigation, retrieval-augmented memory, automated tes
               Semantic + FTS Search
                         |
                         v
-               Patch Proposal
+                Patch Proposal
                         |
                         v
-                Human Approval
+                 Human Approval
                         |
                         v
-                Patch Staging
+                 Patch Staging
                         |
                         v
-              Docker Verification
+               Docker Verification
                         |
                         v
-                Recovery Report
+                 Recovery Report
 
              React Operations Dashboard
                         |
@@ -296,6 +302,7 @@ docker build -f Dockerfile.verification -t rootly-verification:latest .
 The verification runner uses a disposable container to execute the configured test suite.
 
 The verification workflow is designed to:
+
 - Use an isolated workspace.
 - Disable container network access during verification.
 - Avoid modifying the original repository.
